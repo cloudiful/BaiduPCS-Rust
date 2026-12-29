@@ -370,6 +370,7 @@ async fn main() -> anyhow::Result<()> {
         // 文件API
         .route("/files", get(handlers::get_file_list))
         .route("/files/search", get(handlers::search_files))
+        .route("/files/metadata/probe", post(handlers::probe_metadata))
         .route("/files/download", get(handlers::get_download_url))
         .route("/files/folder", post(handlers::create_folder))
         .route("/files/delete", post(handlers::delete_files))

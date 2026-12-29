@@ -22,6 +22,18 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
+pub mod metadata_probe;
+
+const LOOKUP_PAGE_SIZE: u32 = 1000;
+const LOOKUP_MAX_PAGES: u32 = 100;
+
+fn lookup_parent(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(idx) => &path[..idx],
+    }
+}
+
 /// 分块删除时单次删除请求最多包含的文件数。
 ///
 /// 删除大目录会按内部递归文件总数计费,超过阈值会触发百度二次安全验证(errno=132)。
@@ -1041,6 +1053,32 @@ impl NetdiskClient {
             .await
     }
 
+    fn list_request(
+        &self,
+        client: &Client,
+        dir: &str,
+        page: u32,
+        page_size: u32,
+        order: &str,
+        desc_str: &str,
+    ) -> reqwest::RequestBuilder {
+        client
+            .get("https://pan.baidu.com/rest/2.0/xpan/file")
+            .query(&[
+                ("method", "list"),
+                ("order", order),
+                ("desc", desc_str),
+                ("showempty", "0"),
+                ("web", "1"),
+                ("page", &page.to_string()),
+                ("num", &page_size.to_string()),
+                ("dir", dir),
+                ("t", &chrono::Utc::now().timestamp_millis().to_string()),
+            ])
+            .header("Cookie", self.bduss_cookie_header())
+            .header("User-Agent", &self.mobile_user_agent)
+    }
+
     /// 获取文件列表（可指定排序）
     ///
     /// # 参数
@@ -1061,8 +1099,6 @@ impl NetdiskClient {
             dir, page, order, desc
         );
 
-        let url = "https://pan.baidu.com/rest/2.0/xpan/file";
-
         // 仅允许百度支持的三个排序字段，其余回退到 name
         let order = match order {
             "time" | "size" | "name" => order,
@@ -1071,21 +1107,7 @@ impl NetdiskClient {
         let desc_str = if desc { "1" } else { "0" };
 
         let response = self
-            .client
-            .get(url)
-            .query(&[
-                ("method", "list"),
-                ("order", order),
-                ("desc", desc_str),
-                ("showempty", "0"),
-                ("web", "1"),
-                ("page", &page.to_string()),
-                ("num", &page_size.to_string()),
-                ("dir", dir),
-                ("t", &chrono::Utc::now().timestamp_millis().to_string()),
-            ])
-            .header("Cookie", self.bduss_cookie_header())
-            .header("User-Agent", &self.mobile_user_agent)
+            .list_request(&self.client, dir, page, page_size, order, desc_str)
             .send()
             .await;
 
@@ -1235,21 +1257,15 @@ impl NetdiskClient {
     ///
     /// 分页遍历父目录（每页 1000，最多 100 页 ≈ 10 万项）直至命中或翻完。
     async fn find_file_item_by_path(&self, path: &str) -> Result<Option<crate::netdisk::FileItem>> {
-        let parent = match path.rfind('/') {
-            Some(0) | None => "/".to_string(),
-            Some(idx) => path[..idx].to_string(),
-        };
-
-        const PAGE_SIZE: u32 = 1000;
-        const MAX_PAGES: u32 = 100;
-        for page in 1..=MAX_PAGES {
-            let resp = self.get_file_list(&parent, page, PAGE_SIZE).await?;
+        let parent = lookup_parent(path);
+        for page in 1..=LOOKUP_MAX_PAGES {
+            let resp = self.get_file_list(parent, page, LOOKUP_PAGE_SIZE).await?;
             let count = resp.list.len();
             if let Some(item) = resp.list.into_iter().find(|it| it.path == path) {
                 return Ok(Some(item));
             }
             // 不足一页说明已到末页
-            if count < PAGE_SIZE as usize {
+            if count < LOOKUP_PAGE_SIZE as usize {
                 break;
             }
         }
