@@ -2,11 +2,33 @@ use super::{lookup_parent, NetdiskClient, LOOKUP_MAX_PAGES, LOOKUP_PAGE_SIZE};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+enum Source {
+    #[default]
+    Xpan,
+    Web,
+}
+
+impl TryFrom<String> for Source {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "xpan" => Ok(Self::Xpan),
+            "web" => Ok(Self::Web),
+            _ => Err("invalid metadata source"),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProbeRequest {
     paths: Vec<String>,
     pub(crate) uid: Option<u64>,
+    #[serde(default)]
+    source: Source,
 }
 
 impl ProbeRequest {
@@ -14,6 +36,7 @@ impl ProbeRequest {
         let mut seen = HashSet::new();
         self.uid != Some(0)
             && (1..=100).contains(&self.paths.len())
+            && (self.source != Source::Web || self.paths.len() == 1)
             && self.paths.iter().all(|path| {
                 path.len() <= 4096
                     && path.starts_with('/')
@@ -70,9 +93,15 @@ pub struct ProbeResult {
     list: Checksum,
     filemetas: Checksum,
     comparison: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<Source>,
 }
 
-fn compare(listed: Vec<Record>, records: Vec<Record>) -> Result<Vec<ProbeResult>, String> {
+fn compare(
+    listed: Vec<Record>,
+    records: Vec<Record>,
+    source: Source,
+) -> Result<Vec<ProbeResult>, String> {
     let mut by_id = HashMap::new();
     for record in records {
         if record.fs_id == 0 || record.isdir != 0 || by_id.insert(record.fs_id, record).is_some() {
@@ -102,12 +131,28 @@ fn compare(listed: Vec<Record>, records: Vec<Record>) -> Result<Vec<ProbeResult>
                 list,
                 filemetas,
                 comparison,
+                source: (source == Source::Web).then_some(source),
             })
         })
         .collect()
 }
 
-fn parse_response(stage: &str, body: &[u8]) -> Result<Vec<Record>, String> {
+#[derive(Clone, Copy)]
+enum Stage {
+    List,
+    Filemetas(Source),
+}
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Filemetas(_) => "filemetas",
+        }
+    }
+}
+
+fn parse_response(stage: Stage, body: &[u8]) -> Result<Vec<Record>, String> {
     #[derive(Deserialize)]
     struct Status {
         errno: i64,
@@ -116,21 +161,36 @@ fn parse_response(stage: &str, body: &[u8]) -> Result<Vec<Record>, String> {
     struct Data {
         list: Vec<Record>,
     }
-    let invalid = |_| format!("{stage}: malformed response");
+    #[derive(Deserialize)]
+    struct WebData {
+        info: Vec<Record>,
+    }
+    let name = stage.name();
+    let invalid = |_| format!("{name}: malformed response");
     let status: Status = serde_json::from_slice(body).map_err(invalid)?;
     if status.errno != 0 {
-        return Err(format!("{stage}: errno={}", status.errno));
+        return Err(format!("{name}: errno={}", status.errno));
     }
-    let data: Data = serde_json::from_slice(body).map_err(invalid)?;
-    for item in &data.list {
+    let records = match stage {
+        Stage::Filemetas(Source::Web) => {
+            serde_json::from_slice::<WebData>(body)
+                .map_err(invalid)?
+                .info
+        }
+        Stage::List | Stage::Filemetas(Source::Xpan) => {
+            serde_json::from_slice::<Data>(body).map_err(invalid)?.list
+        }
+    };
+    for item in &records {
         if item.status.errno != 0 {
-            return Err(format!("{stage}: item errno={}", item.status.errno));
+            return Err(format!("{name}: item errno={}", item.status.errno));
         }
     }
-    Ok(data.list)
+    Ok(records)
 }
 
-async fn fetch(stage: &str, request: reqwest::RequestBuilder) -> Result<Vec<Record>, String> {
+async fn fetch(operation: Stage, request: reqwest::RequestBuilder) -> Result<Vec<Record>, String> {
+    let stage = operation.name();
     let mut response = request
         .send()
         .await
@@ -149,11 +209,32 @@ async fn fetch(stage: &str, request: reqwest::RequestBuilder) -> Result<Vec<Reco
         }
         body.extend_from_slice(&chunk);
     }
-    parse_response(stage, &body)
+    parse_response(operation, &body)
+}
+
+fn web_query(client: &reqwest::Client, path: &str) -> Result<reqwest::RequestBuilder, String> {
+    let target = serde_json::to_string(&[path]).map_err(|_| "probe: invalid target")?;
+    Ok(client.get("https://pan.baidu.com/api/filemetas").query(&[
+        ("target", target.as_str()),
+        ("dlink", "0"),
+        ("web", "5"),
+        ("origin", "dlna"),
+    ]))
 }
 
 impl NetdiskClient {
     pub(crate) async fn probe_metadata(
+        &self,
+        request: &ProbeRequest,
+    ) -> Result<Vec<ProbeResult>, String> {
+        let result = self.probe_metadata_inner(request).await;
+        match request.source {
+            Source::Xpan => result,
+            Source::Web => result.map_err(|message| format!("web {message}")),
+        }
+    }
+
+    async fn probe_metadata_inner(
         &self,
         request: &ProbeRequest,
     ) -> Result<Vec<ProbeResult>, String> {
@@ -174,7 +255,7 @@ impl NetdiskClient {
                     return Err("list: page limit exceeded".into());
                 }
                 let query = self.list_request(&client, parent, page, LOOKUP_PAGE_SIZE, "name", "0");
-                let items = fetch("list", query).await?;
+                let items = fetch(Stage::List, query).await?;
                 let count = items.len();
                 if count > LOOKUP_PAGE_SIZE as usize {
                     return Err("list: invalid page size".into());
@@ -200,16 +281,24 @@ impl NetdiskClient {
             .iter()
             .map(|p| found.remove(p.as_str()).ok_or("list: missing file"))
             .collect::<Result<Vec<_>, _>>()?;
-        let fsids = serde_json::to_string(&ids).map_err(|_| "probe: invalid IDs")?;
-        let query = client
-            .get("https://pan.baidu.com/rest/2.0/xpan/multimedia")
-            .query(&[
-                ("method", "filemetas"),
-                ("fsids", fsids.as_str()),
-                ("dlink", "0"),
-            ])
-            .header("Cookie", self.bduss_cookie_header())
-            .header("User-Agent", &self.mobile_user_agent);
-        compare(listed, fetch("filemetas", query).await?)
+        let query = match request.source {
+            Source::Xpan => {
+                let fsids = serde_json::to_string(&ids).map_err(|_| "probe: invalid IDs")?;
+                client
+                    .get("https://pan.baidu.com/rest/2.0/xpan/multimedia")
+                    .query(&[
+                        ("method", "filemetas"),
+                        ("fsids", fsids.as_str()),
+                        ("dlink", "0"),
+                    ])
+                    .header("User-Agent", &self.mobile_user_agent)
+            }
+            Source::Web => {
+                web_query(&client, &request.paths[0])?.header("User-Agent", &self.web_user_agent)
+            }
+        }
+        .header("Cookie", self.bduss_cookie_header());
+        let records = fetch(Stage::Filemetas(request.source), query).await?;
+        compare(listed, records, request.source)
     }
 }
