@@ -1,6 +1,7 @@
 // 文件API处理器
 
 use crate::encryption::EncryptionService;
+use crate::netdisk::client::metadata_probe::{ProbeRequest, ProbeResult};
 use crate::netdisk::FileItem;
 use crate::server::handlers::ApiResponse;
 use crate::server::AppState;
@@ -12,6 +13,27 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tracing::{error, info, warn};
+
+pub async fn probe_metadata(
+    State(state): State<AppState>,
+    request: Result<Json<ProbeRequest>, axum::extract::rejection::JsonRejection>,
+) -> Json<ApiResponse<Vec<ProbeResult>>> {
+    let request = match request {
+        Ok(Json(request)) if request.is_valid() => request,
+        _ => return Json(ApiResponse::error(400, "无效的文件探测请求".to_string())),
+    };
+    let uid = request.uid.map(crate::auth::Uid::new);
+    let Some(client) = state.client_for_or_active(uid).await else {
+        return Json(ApiResponse::error(
+            401,
+            "未登录或客户端未初始化".to_string(),
+        ));
+    };
+    match client.probe_metadata(&request).await {
+        Ok(results) => Json(ApiResponse::success(results)),
+        Err(message) => Json(ApiResponse::error(502, message)),
+    }
+}
 
 /// 文件列表查询参数
 #[derive(Debug, Deserialize)]
